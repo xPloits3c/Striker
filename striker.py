@@ -12,11 +12,13 @@ import hashlib
 import logging
 import re
 import os
+import html
 import subprocess
 import threading
-from dataclasses import dataclass, asdict, field
+from difflib import SequenceMatcher
+from dataclasses import dataclass, asdict, field, fields as dc_fields
 from typing import List, Dict, Set, Optional, Tuple
-from urllib.parse import urljoin, urlparse, parse_qs
+from urllib.parse import urljoin, urlparse, parse_qs, urlencode
 from datetime import datetime
 from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -58,6 +60,11 @@ REQUEST_TIMEOUT = 10
 RETRY_COUNT     = 3
 DELAY_MIN       = 0.5
 DELAY_MAX       = 1.5
+
+# Boolean-based SQLi similarity thresholds
+BOOL_TRUE_SIM_MIN   = 0.95   # TRUE page must closely resemble baseline
+BOOL_SIM_DELTA_MIN  = 0.10   # TRUE vs FALSE must differ by at least this
+SIM_SAMPLE_CHARS    = 5000   # cap text compared, to bound SequenceMatcher cost
 
 DBMS_FINGERPRINTS = {
     "MySQL":      ["sql syntax", "mysql_fetch", "mysql_num_rows", "mysql_error", "you have an error in your sql"],
@@ -134,6 +141,7 @@ def log_info(message: str):
 
 def log_success(message: str):
     print(f"{Fore.GREEN}[+]{Style.RESET_ALL} {message}")
+    logging.info(message)
 
 def log_warning(message: str):
     print(f"{Fore.YELLOW}[!]{Style.RESET_ALL} {message}")
@@ -145,6 +153,7 @@ def log_error(message: str):
 
 def log_vulnerable(message: str):
     print(f"{Fore.RED}[VULN]{Style.RESET_ALL} {message}")
+    logging.warning(f"VULN: {message}")
 
 def get_random_user_agent() -> str:
     return random.choice(USER_AGENTS)
@@ -175,16 +184,57 @@ def log_kv(key: str, value: str, status: Optional[bool] = None):
     color = Fore.GREEN if status is True else (Fore.RED if status is False else Fore.CYAN)
     print(f"{color}[*] {key}: {value}{Style.RESET_ALL}")
 
+def build_url_with_param(base_url: str, param_name: str, value: str) -> str:
+    """Return base_url with `param_name` SET to `value`, replacing any existing
+    occurrence instead of appending a duplicate. This is the correct way to inject
+    a payload into an existing query string (requests would otherwise append)."""
+    parsed = urlparse(base_url)
+    params = parse_qs(parsed.query, keep_blank_values=True)
+    params[param_name] = [value]
+    new_query = urlencode(params, doseq=True)
+    return parsed._replace(query=new_query).geturl()
+
+def build_curl(base_url: str, param_name: str, payload: str) -> str:
+    """Reproducible PoC command for a finding."""
+    full = build_url_with_param(base_url, param_name, payload)
+    return f"curl -ks -A '{get_random_user_agent()}' \"{full}\""
+
+def _similarity(a: str, b: str) -> float:
+    """Ratio in [0,1]; inputs are already capped by the caller for performance."""
+    return SequenceMatcher(None, a, b).ratio()
+
+def esc(value) -> str:
+    """HTML-escape untrusted values before embedding them in a report.
+    Target-controlled data (URLs, params, payloads, emails, subdomains) must
+    never reach the DOM raw, or opening the report becomes self-XSS."""
+    return html.escape(str(value), quote=True)
+
+# ──────────────────────────────────────────────────────────────
+# HTTP SESSION (thread-local — one Session per worker thread)
+# ──────────────────────────────────────────────────────────────
+# requests.Session is not guaranteed thread-safe, so sharing one across a
+# ThreadPoolExecutor can corrupt state. Each thread gets its own.
+_thread_local = threading.local()
+
+def _get_session() -> requests.Session:
+    s = getattr(_thread_local, "session", None)
+    if s is None:
+        s = requests.Session()
+        s.headers.update({"User-Agent": get_random_user_agent()})
+        _thread_local.session = s
+    return s
+
 def safe_request(url: str, method: str = "GET", params: Dict = None,
                  data: Dict = None, timeout: int = REQUEST_TIMEOUT) -> Optional[requests.Response]:
     headers = {"User-Agent": get_random_user_agent()}
+    session = _get_session()
     for attempt in range(RETRY_COUNT):
         try:
             if method.upper() == "GET":
-                resp = SESSION.get(url, params=params, headers=headers,
+                resp = session.get(url, params=params, headers=headers,
                                    timeout=timeout, verify=False, allow_redirects=True)
             else:
-                resp = SESSION.post(url, data=data, headers=headers,
+                resp = session.post(url, data=data, headers=headers,
                                     timeout=timeout, verify=False, allow_redirects=True)
             return resp
         except requests.exceptions.Timeout:
@@ -200,10 +250,6 @@ def safe_request(url: str, method: str = "GET", params: Dict = None,
 # Disable SSL warnings
 requests.packages.urllib3.disable_warnings()
 
-# Global HTTP Session (Connection Pooling)
-SESSION = requests.Session()
-SESSION.headers.update({"User-Agent": get_random_user_agent()})
-
 
 # ──────────────────────────────────────────────────────────────
 # SQL INJECTION MODULE
@@ -215,20 +261,22 @@ class SQLiTester:
 
     def create_baseline(self, base_url: str, param_name: str, original_value: str) -> Optional[Dict]:
         try:
-            resp = safe_request(base_url)
+            # Request the URL with the original value correctly set on the param.
+            resp = safe_request(build_url_with_param(base_url, param_name, original_value))
             if not resp:
                 return None
             return {
                 "status_code":    resp.status_code,
                 "content_length": len(resp.text),
                 "content_hash":   hashlib.md5(resp.text.encode()).hexdigest(),
-                "text_sample":    resp.text[:500],
+                "content":        resp.text[:SIM_SAMPLE_CHARS],
             }
         except Exception:
             return None
 
     def is_boolean_injectable(self, base_url: str, param_name: str,
                               original_value: str, baseline: Dict) -> Tuple[bool, Optional[str]]:
+        base_sample = baseline.get("content", "")
         true_payloads = [
             f"{original_value}' AND '1'='1",
             f"{original_value}' AND 1=1 -- ",
@@ -241,18 +289,20 @@ class SQLiTester:
         ]
         for true_payload, false_payload in zip(true_payloads, false_payloads):
             try:
-                resp_true  = safe_request(base_url, params={param_name: true_payload})
-                resp_false = safe_request(base_url, params={param_name: false_payload})
+                resp_true  = safe_request(build_url_with_param(base_url, param_name, true_payload))
+                resp_false = safe_request(build_url_with_param(base_url, param_name, false_payload))
                 if not resp_true or not resp_false:
                     continue
-                true_hash     = hashlib.md5(resp_true.text.encode()).hexdigest()
-                false_hash    = hashlib.md5(resp_false.text.encode()).hexdigest()
-                baseline_hash = baseline.get("content_hash", "")
-                if true_hash != false_hash and true_hash == baseline_hash and false_hash != baseline_hash:
+                # Content-similarity comparison is robust to dynamic noise
+                # (CSRF tokens, timestamps, ads) that breaks exact-hash equality.
+                true_sim  = _similarity(base_sample, resp_true.text[:SIM_SAMPLE_CHARS])
+                false_sim = _similarity(base_sample, resp_false.text[:SIM_SAMPLE_CHARS])
+                if true_sim >= BOOL_TRUE_SIM_MIN and (true_sim - false_sim) >= BOOL_SIM_DELTA_MIN:
                     return True, true_payload
-                if resp_true.status_code != resp_false.status_code:
-                    if resp_true.status_code == baseline.get("status_code"):
-                        return True, true_payload
+                # Status-code divergence fallback
+                if resp_true.status_code != resp_false.status_code and \
+                   resp_true.status_code == baseline.get("status_code"):
+                    return True, true_payload
             except Exception:
                 continue
         return False, None
@@ -271,7 +321,8 @@ class SQLiTester:
                     confirmed = 0
                     for _ in range(3):
                         start = time.time()
-                        resp = safe_request(base_url, params={param_name: payload}, timeout=15)
+                        resp = safe_request(
+                            build_url_with_param(base_url, param_name, payload), timeout=15)
                         elapsed = time.time() - start
                         if resp and elapsed >= 4.5:
                             confirmed += 1
@@ -299,9 +350,13 @@ class SQLiTester:
         ]
         for payload in payloads:
             try:
-                resp = safe_request(base_url, params={param_name: payload})
-                if resp and "error" in resp.text.lower():
-                    dbms = self.get_dbms_fingerprint(resp.text)
+                resp = safe_request(build_url_with_param(base_url, param_name, payload))
+                if not resp:
+                    continue
+                # Only flag on an actual DBMS error fingerprint, not the generic
+                # word "error" (which matches countless benign pages).
+                dbms = self.get_dbms_fingerprint(resp.text)
+                if dbms:
                     return True, payload, dbms
             except Exception:
                 continue
@@ -322,8 +377,10 @@ class SQLiTester:
             vulns.append(Vulnerability(
                 target=base_url, vuln_type="SQL Injection",
                 parameter=param_name, technique="Boolean-based",
-                payload=bool_payload, proof="TRUE/FALSE structural difference confirmed",
-                confidence=0.95, severity="Critical"))
+                payload=bool_payload, proof="TRUE/FALSE content-similarity divergence confirmed",
+                confidence=0.95, severity="Critical",
+                affected_parameter=param_name,
+                curl_command=build_curl(base_url, param_name, bool_payload)))
 
         get_random_delay()
         is_time_inj, time_payload = self.is_time_injectable(base_url, param_name, original_value)
@@ -333,7 +390,9 @@ class SQLiTester:
                 target=base_url, vuln_type="SQL Injection",
                 parameter=param_name, technique="Time-based Blind",
                 payload=time_payload, proof="Response delay >=4.5s confirmed (3x validation)",
-                confidence=0.90, severity="Critical"))
+                confidence=0.90, severity="Critical",
+                affected_parameter=param_name,
+                curl_command=build_curl(base_url, param_name, time_payload)))
 
         get_random_delay()
         is_err_inj, err_payload, dbms = self.is_error_injectable(
@@ -344,7 +403,9 @@ class SQLiTester:
                 target=base_url, vuln_type="SQL Injection",
                 parameter=param_name, technique="Error-based",
                 payload=err_payload, proof=f"DBMS Error fingerprint: {dbms}",
-                confidence=0.85, dbms=dbms, severity="Critical"))
+                confidence=0.85, dbms=dbms, severity="Critical",
+                affected_parameter=param_name,
+                curl_command=build_curl(base_url, param_name, err_payload)))
         return vulns
 
 
@@ -358,9 +419,12 @@ class XSSTester:
     def detect_context(self, param_value: str, response_text: str) -> str:
         if f'"{param_value}"' in response_text or f"'{param_value}'" in response_text:
             return "Attribute"
-        if re.search(rf'<script[^>]*>.*{re.escape(param_value)}.*</script>',
-                     response_text, re.DOTALL | re.IGNORECASE):
-            return "JavaScript"
+        # Bounded, non-greedy scan of each <script> block avoids the catastrophic
+        # backtracking that a `.*PAYLOAD.*` DOTALL pattern can trigger on big pages.
+        for m in re.finditer(r'<script[^>]*>(.*?)</script>',
+                             response_text, re.DOTALL | re.IGNORECASE):
+            if param_value in m.group(1):
+                return "JavaScript"
         if param_value in response_text and "href=" in response_text:
             return "URL"
         return "HTML Body"
@@ -369,10 +433,10 @@ class XSSTester:
                          original_value: str) -> Tuple[bool, Optional[str], Optional[str]]:
         test_payload = f'STRIKER_TEST_{int(time.time())}'
         try:
-            resp = safe_request(base_url, params={param_name: test_payload})
+            resp = safe_request(build_url_with_param(base_url, param_name, test_payload))
             if resp and test_payload in resp.text:
                 xss_payload = "<img src=x onerror=alert('XSS')>"
-                resp_xss = safe_request(base_url, params={param_name: xss_payload})
+                resp_xss = safe_request(build_url_with_param(base_url, param_name, xss_payload))
                 if resp_xss and xss_payload in resp_xss.text:
                     context = self.detect_context(xss_payload, resp_xss.text)
                     return True, xss_payload, context
@@ -390,7 +454,9 @@ class XSSTester:
                 target=base_url, vuln_type="XSS (Reflected)",
                 parameter=param_name, technique=f"HTML context: {context}",
                 payload=payload, proof=f"Payload reflected unescaped in {context}",
-                confidence=0.95, severity="High"))
+                confidence=0.95, severity="High",
+                affected_parameter=param_name,
+                curl_command=build_curl(base_url, param_name, payload)))
         return vulns
 
 
@@ -430,7 +496,7 @@ class LFITester:
         for payload, desc in self.get_lfi_payloads():
             try:
                 get_random_delay()
-                resp = safe_request(base_url, params={param_name: payload})
+                resp = safe_request(build_url_with_param(base_url, param_name, payload))
                 if resp:
                     is_included, filename = self.detect_file_inclusion(resp.text)
                     if is_included:
@@ -439,7 +505,9 @@ class LFITester:
                             target=base_url, vuln_type="Local File Inclusion",
                             parameter=param_name, technique=desc,
                             payload=payload, proof=f"File content detected: {filename}",
-                            confidence=0.98, severity="Critical"))
+                            confidence=0.98, severity="Critical",
+                            affected_parameter=param_name,
+                            curl_command=build_curl(base_url, param_name, payload)))
                         break
             except Exception:
                 continue
@@ -495,10 +563,10 @@ class AdvancedCrawler:
     def extract_parameters(self, url: str) -> Dict[str, List[str]]:
         return {k: v for k, v in parse_qs(urlparse(url).query).items()}
 
-    def extract_forms(self, html: str, page_url: str) -> List[Dict]:
+    def extract_forms(self, html_text: str, page_url: str) -> List[Dict]:
         forms = []
         try:
-            soup = BeautifulSoup(html, 'html.parser')
+            soup = BeautifulSoup(html_text, 'html.parser')
             for form in soup.find_all('form'):
                 form_data = {
                     'action': urljoin(page_url, form.get('action', '')),
@@ -519,6 +587,10 @@ class AdvancedCrawler:
 
     def crawl(self) -> Dict[str, CrawledURL]:
         log_info(f"Starting crawl with max depth {self.max_depth}")
+        # Seed from robots.txt / sitemap so disallowed and listed paths get visited.
+        for seed in self.parse_robots_txt():
+            if is_same_origin(seed, self.base_url):
+                self._crawl_recursive(seed, 1)
         self._crawl_recursive(self.base_url, 0)
         log_success(f"Crawled {len(self.visited)} URLs")
         return self.crawled_data
@@ -569,7 +641,7 @@ class FullLinkCrawler:
         self.visited:   Set[str]          = set()
         self.links:     List[LinkEntry]   = []
         self.emails:    Set[str]          = set()
-        self._lock      = threading.Lock()
+        self._link_urls: Set[str]         = set()   # O(1) dedup index
 
     def _classify(self, url: str) -> str:
         if url.startswith("mailto:"):
@@ -604,10 +676,10 @@ class FullLinkCrawler:
     def _crawl_page(self, url: str, source: str, depth: int):
         if depth > self.max_depth:
             return
-        with self._lock:
-            if url in self.visited or len(self.visited) >= self.max_urls:
-                return
-            self.visited.add(url)
+        # Single-threaded recursive DFS: no lock needed.
+        if url in self.visited or len(self.visited) >= self.max_urls:
+            return
+        self.visited.add(url)
 
         log_info(f"  [D{depth}] {url}")
         resp = safe_request(url)
@@ -627,8 +699,7 @@ class FullLinkCrawler:
                 return
             if norm.startswith("mailto:"):
                 email = norm[7:]
-                with self._lock:
-                    self.emails.add(email)
+                self.emails.add(email)
                 entry = LinkEntry(url=norm, source_page=url,
                                   link_type="email", depth=depth,
                                   has_params=False)
@@ -637,10 +708,9 @@ class FullLinkCrawler:
                 entry = LinkEntry(url=norm, source_page=url,
                                   link_type=ltype, depth=depth,
                                   has_params=has_parameters(norm))
-            with self._lock:
-                existing_urls = {l.url for l in self.links}
-                if norm not in existing_urls:
-                    self.links.append(entry)
+            if norm not in self._link_urls:
+                self._link_urls.add(norm)
+                self.links.append(entry)
             if (not link_type_override or link_type_override == "internal") \
                and self._classify(norm) == "internal":
                 new_internal.append(norm)
@@ -656,9 +726,7 @@ class FullLinkCrawler:
         for tag in soup.find_all('form', action=True):
             _add(tag['action'], "form")
         for match in re.finditer(r'[\w.+-]+@[\w-]+\.[\w.]+', resp.text):
-            e = match.group(0)
-            with self._lock:
-                self.emails.add(e)
+            self.emails.add(match.group(0))
 
         for next_url in new_internal:
             self._crawl_page(next_url, source=url, depth=depth + 1)
@@ -680,16 +748,17 @@ class FullLinkCrawler:
                 return '<tr><td colspan="3" class="empty">— none found —</td></tr>'
             out = ""
             for e in entries:
-                src = f'<span class="src">{e.source_page}</span>' if show_source else ""
+                src = f'<span class="src">{esc(e.source_page)}</span>' if show_source else ""
                 p   = '<span class="badge param">PARAMS</span>' if e.has_params else ""
                 out += (f'<tr>'
-                        f'<td><a href="{e.url}" target="_blank">{e.url}</a>{p}</td>'
+                        f'<td><a href="{esc(e.url)}" target="_blank" rel="noopener noreferrer">{esc(e.url)}</a>{p}</td>'
                         f'<td class="depth">D{e.depth}</td>'
                         f'{"<td>" + src + "</td>" if show_source else ""}'
                         f'</tr>\n')
             return out
 
-        html = f"""<!DOCTYPE html>
+        base_url_e = esc(self.base_url)
+        html_doc = f"""<!DOCTYPE html>
 <html lang="en">
 <head>
   <meta charset="UTF-8">
@@ -744,7 +813,7 @@ class FullLinkCrawler:
 <div class="wrapper">
   <div class="header">
     <pre>STRIKER v4.3 - Link Surface Map</pre>
-    <div class="sub">Link Surface Map — {self.base_url}</div>
+    <div class="sub">Link Surface Map — {base_url_e}</div>
     <div class="meta">Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} | Depth: {self.max_depth} | Pages: {len(self.visited)}</div>
   </div>
   <div class="stats">
@@ -781,7 +850,7 @@ class FullLinkCrawler:
     <table id="tbl-forms"><thead><tr><th>Form Action URL</th><th>Depth</th><th>Source Page</th></tr></thead><tbody>{rows(forms)}</tbody></table>
   </div></div>
   <div id="tab-emails" class="tab-content"><div class="section">
-    <div class="email-list">{"".join(f'<div class="email-chip">{e}</div>' for e in emails) or '<p class="empty">No emails found.</p>'}</div>
+    <div class="email-list">{"".join(f'<div class="email-chip">{esc(e)}</div>' for e in emails) or '<p class="empty">No emails found.</p>'}</div>
   </div></div>
   <div id="tab-params" class="tab-content"><div class="section">
     <input class="search-bar" placeholder="Filter parameterised URLs..." oninput="filterTable('tbl-params',this.value)">
@@ -817,7 +886,7 @@ function filterTable(tableId,query){{
 </body></html>"""
 
         with open(filename, 'w', encoding='utf-8') as f:
-            f.write(html)
+            f.write(html_doc)
         log_success(f"Matrix HTML report saved → {filename}")
         return str(filename)
 
@@ -953,21 +1022,22 @@ class DNSScanner:
                 color_map = {"A":"#00ff41","AAAA":"#00e5ff","MX":"#ffd700",
                              "NS":"#ff9900","TXT":"#cc99ff","CNAME":"#ff6699","SOA":"#888"}
                 color = color_map.get(rtype,"#aaa")
-                rec_rows += (f'<tr><td style="color:{color};font-weight:bold">{rtype}</td>'
-                             f'<td>{val}</td></tr>\n')
+                rec_rows += (f'<tr><td style="color:{color};font-weight:bold">{esc(rtype)}</td>'
+                             f'<td>{esc(val)}</td></tr>\n')
         if not rec_rows:
             rec_rows = '<tr><td colspan="2" class="empty">No records found</td></tr>'
         sub_rows = ""
         for s in self.found_subs:
             ips   = ', '.join(s['ips'])
             cname = ', '.join(s.get('cname',[]))
-            sub_rows += (f'<tr><td><span style="color:#00ff41">{s["subdomain"]}</span></td>'
-                         f'<td>{ips}</td><td style="color:#666">{cname}</td></tr>\n')
+            sub_rows += (f'<tr><td><span style="color:#00ff41">{esc(s["subdomain"])}</span></td>'
+                         f'<td>{esc(ips)}</td><td style="color:#666">{esc(cname)}</td></tr>\n')
         if not sub_rows:
             sub_rows = '<tr><td colspan="3" class="empty">No subdomains found</td></tr>'
 
-        html = f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
-<title>STRIKER DNS – {self.domain}</title>
+        domain_e = esc(self.domain)
+        html_doc = f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>STRIKER DNS – {domain_e}</title>
 <style>
   :root{{--bg:#0a0a0a;--bg2:#111;--green:#00ff41;--dkgreen:#00b32c;--dim:#1a3a1a;--border:#1e5e1e;--text:#b8ffb8;--header:#003d00;}}
   *{{box-sizing:border-box;margin:0;padding:0;}}
@@ -993,7 +1063,7 @@ class DNSScanner:
 <canvas id="matrix-canvas"></canvas>
 <div class="wrapper">
   <div class="header"><pre>DNS SCAN</pre>
-    <div class="sub">DNS Surface Analysis — {self.domain}</div>
+    <div class="sub">DNS Surface Analysis — {domain_e}</div>
     <div style="color:#555;font-size:11px">Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</div>
   </div>
   <div class="stats">
@@ -1003,7 +1073,7 @@ class DNSScanner:
     <div class="stat-box"><div class="num">{len(self.dns_records.get('MX',[]))}</div><div class="lbl">Mail Servers</div></div>
     <div class="stat-box"><div class="num">{len(self.dns_records.get('NS',[]))}</div><div class="lbl">Nameservers</div></div>
   </div>
-  <div class="section"><h2>▸ DNS Records — {self.domain}</h2>
+  <div class="section"><h2>▸ DNS Records — {domain_e}</h2>
     <table><thead><tr><th>Type</th><th>Value</th></tr></thead><tbody>{rec_rows}</tbody></table>
   </div>
   <div class="section"><h2>▸ Discovered Subdomains ({len(self.found_subs)})</h2>
@@ -1023,7 +1093,7 @@ class DNSScanner:
 </script></body></html>"""
 
         with open(filename, 'w', encoding='utf-8') as f:
-            f.write(html)
+            f.write(html_doc)
         log_success(f"DNS HTML report saved → {filename}")
         return str(filename)
 
@@ -1232,7 +1302,7 @@ class WAFDetector:
 
 
 # ──────────────────────────────────────────────────────────────
-# REPORT GENERATOR  ← AGGIORNATO
+# REPORT GENERATOR
 # ──────────────────────────────────────────────────────────────
 class ReportGenerator:
     def __init__(self, vulnerabilities: List[Vulnerability],
@@ -1264,12 +1334,13 @@ class ReportGenerator:
     # ── CSV ──────────────────────────────────────────────────
     def generate_csv(self) -> str:
         filename = self.output_dir / f"striker_report_{self.timestamp}.csv"
+        # Always emit a header row, even with zero findings.
+        fieldnames = [f.name for f in dc_fields(Vulnerability)]
         with open(filename, 'w', newline='') as f:
-            if self.vulnerabilities:
-                writer = csv.DictWriter(f, fieldnames=self.vulnerabilities[0].to_dict().keys())
-                writer.writeheader()
-                for vuln in self.vulnerabilities:
-                    writer.writerow(vuln.to_dict())
+            writer = csv.DictWriter(f, fieldnames=fieldnames)
+            writer.writeheader()
+            for vuln in self.vulnerabilities:
+                writer.writerow(vuln.to_dict())
         return str(filename)
 
     # ── HTML ─────────────────────────────────────────────────
@@ -1278,16 +1349,16 @@ class ReportGenerator:
         # ── Vulnerability rows ────────────────────────────────
         vuln_rows = ""
         for vuln in self.vulnerabilities:
-            sc = vuln.severity.lower()
+            sc = esc(vuln.severity.lower())
             vuln_rows += f"""
         <tr>
-          <td><code>{vuln.target}</code></td>
-          <td>{vuln.vuln_type}</td>
-          <td><code>{vuln.parameter}</code></td>
-          <td class="{sc}">{vuln.severity}</td>
+          <td><code>{esc(vuln.target)}</code></td>
+          <td>{esc(vuln.vuln_type)}</td>
+          <td><code>{esc(vuln.parameter)}</code></td>
+          <td class="{sc}">{esc(vuln.severity)}</td>
           <td>{vuln.confidence:.0%}</td>
-          <td><code>{vuln.payload[:60]}</code></td>
-          <td>{vuln.proof}</td>
+          <td><code>{esc(vuln.payload[:60])}</code></td>
+          <td>{esc(vuln.proof)}</td>
         </tr>"""
 
         # ── Crawler Stats section ─────────────────────────────
@@ -1298,10 +1369,10 @@ class ReportGenerator:
 <h2>🕷️ Crawler Statistics</h2>
 <table>
   <tr><th>Property</th><th>Value</th></tr>
-  <tr><td>Pages visited</td><td>{cs.get('pages_visited', 0)}</td></tr>
-  <tr><td>URLs with parameters</td><td>{cs.get('urls_with_params', 0)}</td></tr>
-  <tr><td>Forms found</td><td>{cs.get('forms_found', 0)}</td></tr>
-  <tr><td>Max depth used</td><td>{cs.get('max_depth', '—')}</td></tr>
+  <tr><td>Pages visited</td><td>{esc(cs.get('pages_visited', 0))}</td></tr>
+  <tr><td>URLs with parameters</td><td>{esc(cs.get('urls_with_params', 0))}</td></tr>
+  <tr><td>Forms found</td><td>{esc(cs.get('forms_found', 0))}</td></tr>
+  <tr><td>Max depth used</td><td>{esc(cs.get('max_depth', '—'))}</td></tr>
 </table>"""
 
         # ── WAF section ───────────────────────────────────────
@@ -1318,7 +1389,7 @@ class ReportGenerator:
   <tr><th>Property</th><th>Value</th></tr>
   <tr><td>WAF Present</td>
       <td><span style="color:{color};font-weight:bold">{'YES' if waf_detected else 'NO'}</span></td></tr>
-  <tr><td>WAF Name</td><td>{waf_name}</td></tr>
+  <tr><td>WAF Name</td><td>{esc(waf_name)}</td></tr>
   <tr><td>Confidence</td><td>{f'{confidence:.0%}' if waf_detected else '—'}</td></tr>
 </table>"""
 
@@ -1338,9 +1409,9 @@ class ReportGenerator:
             advisories_html = ""
             for adv in wp.get('theme_advisories', []):
                 advisories_html += (
-                    f'<tr><td>{adv["id"]}</td><td>{adv["type"]}</td>'
-                    f'<td class="{adv["severity"].lower()}">{adv["severity"]}</td>'
-                    f'<td>{adv["description"]}</td></tr>')
+                    f'<tr><td>{esc(adv["id"])}</td><td>{esc(adv["type"])}</td>'
+                    f'<td class="{esc(adv["severity"].lower())}">{esc(adv["severity"])}</td>'
+                    f'<td>{esc(adv["description"])}</td></tr>')
 
             # REST API info
             rest       = wp.get('rest_api', {})
@@ -1352,21 +1423,21 @@ class ReportGenerator:
   <tr><th>Property</th><th>Value</th></tr>
   <tr><td>Detected</td>
       <td>{'<span style="color:#d32f2f;font-weight:bold">YES</span>' if wp.get('is_wordpress') else 'No'}</td></tr>
-  <tr><td>Version</td><td>{wp.get('version') or '—'}</td></tr>
-  <tr><td>Active Theme</td><td>{wp.get('theme') or '—'}</td></tr>
-  <tr><td>Plugins detected</td><td>{plugins_list}</td></tr>
+  <tr><td>Version</td><td>{esc(wp.get('version') or '—')}</td></tr>
+  <tr><td>Active Theme</td><td>{esc(wp.get('theme') or '—')}</td></tr>
+  <tr><td>Plugins detected</td><td>{esc(plugins_list)}</td></tr>
   <tr><td>wp-admin</td><td>{ep_badge(ep.get('wp_admin', False))}</td></tr>
   <tr><td>wp-login.php</td><td>{ep_badge(ep.get('wp_login', False))}</td></tr>
   <tr><td>xmlrpc.php</td><td>{ep_badge(ep.get('xmlrpc', False))}</td></tr>
   <tr><td>REST API (/wp-json/)</td><td>{ep_badge(ep.get('rest_api', False))}</td></tr>
-  <tr><td>REST API Namespaces</td><td><code>{namespaces}</code></td></tr>
-  <tr><td>Site Name</td><td>{rest.get('site_name') or '—'}</td></tr>
-  <tr><td>Site Description</td><td>{rest.get('description') or '—'}</td></tr>
+  <tr><td>REST API Namespaces</td><td><code>{esc(namespaces)}</code></td></tr>
+  <tr><td>Site Name</td><td>{esc(rest.get('site_name') or '—')}</td></tr>
+  <tr><td>Site Description</td><td>{esc(rest.get('description') or '—')}</td></tr>
 </table>"""
 
             if advisories_html:
                 wp_html += f"""
-<h3>⚠️ Theme Advisories — {wp.get('theme')}</h3>
+<h3>⚠️ Theme Advisories — {esc(wp.get('theme'))}</h3>
 <table>
   <tr><th>CVE ID</th><th>Type</th><th>Severity</th><th>Description</th></tr>
   {advisories_html}
@@ -1379,11 +1450,11 @@ class ReportGenerator:
             rec_rows = ""
             for rtype, vals in dns.get('dns_records', {}).items():
                 for val in vals:
-                    rec_rows += f"<tr><td><strong>{rtype}</strong></td><td>{val}</td></tr>"
+                    rec_rows += f"<tr><td><strong>{esc(rtype)}</strong></td><td>{esc(val)}</td></tr>"
             sub_rows = ""
             for s in dns.get('subdomains', []):
-                sub_rows += (f'<tr><td>{s["subdomain"]}</td>'
-                             f'<td>{", ".join(s["ips"])}</td></tr>')
+                sub_rows += (f'<tr><td>{esc(s["subdomain"])}</td>'
+                             f'<td>{esc(", ".join(s["ips"]))}</td></tr>')
             dns_html = f"""
 <h2>🌐 DNS Analysis</h2>
 <h3>Records</h3>
@@ -1398,7 +1469,7 @@ class ReportGenerator:
 </table>"""
 
         # ── Assemble HTML ─────────────────────────────────────
-        html = f"""<!DOCTYPE html><html><head><title>Striker Report</title>
+        html_doc = f"""<!DOCTYPE html><html><head><title>Striker Report</title>
 <meta charset="UTF-8">
 <style>
   body{{font-family:Arial,sans-serif;margin:20px;background:#f5f5f5}}
@@ -1437,14 +1508,16 @@ class ReportGenerator:
 
         filename = self.output_dir / f"striker_report_{self.timestamp}.html"
         with open(filename, 'w') as f:
-            f.write(html)
+            f.write(html_doc)
         return str(filename)
 
     # ── helpers ───────────────────────────────────────────────
     def _get_summary(self) -> Dict:
         s = {'critical': 0, 'high': 0, 'medium': 0, 'low': 0, 'by_type': {}}
         for v in self.vulnerabilities:
-            s[v.severity.lower()] += 1
+            key = v.severity.lower()
+            if key in s:
+                s[key] += 1
             s['by_type'][v.vuln_type] = s['by_type'].get(v.vuln_type, 0) + 1
         return s
 
@@ -1459,10 +1532,10 @@ class ReportGenerator:
 <strong>High:</strong> <span class="high">{s['high']}</span> &nbsp;|&nbsp;
 <strong>Medium:</strong> <span class="medium">{s['medium']}</span> &nbsp;|&nbsp;
 <strong>Low:</strong> <span class="low">{s['low']}</span><br>
-<strong>WordPress:</strong> {'YES — v' + (wp.get('version') or '?') if wp.get('is_wordpress') else 'Not detected'} &nbsp;|&nbsp;
-<strong>WAF:</strong> {waf.get('waf_name') or 'Not detected'} &nbsp;|&nbsp;
-<strong>Pages crawled:</strong> {cs.get('pages_visited', '—')} &nbsp;|&nbsp;
-<strong>URLs with params:</strong> {cs.get('urls_with_params', '—')}
+<strong>WordPress:</strong> {'YES — v' + esc(wp.get('version') or '?') if wp.get('is_wordpress') else 'Not detected'} &nbsp;|&nbsp;
+<strong>WAF:</strong> {esc(waf.get('waf_name') or 'Not detected')} &nbsp;|&nbsp;
+<strong>Pages crawled:</strong> {esc(cs.get('pages_visited', '—'))} &nbsp;|&nbsp;
+<strong>URLs with params:</strong> {esc(cs.get('urls_with_params', '—'))}
 </p>"""
 
     def generate_all(self) -> List[str]:
@@ -1474,7 +1547,7 @@ class ReportGenerator:
 
 
 # ──────────────────────────────────────────────────────────────
-# MAIN SCANNER  ← AGGIORNATO
+# MAIN SCANNER
 # ──────────────────────────────────────────────────────────────
 class StrikerScanner:
     def __init__(self, target_url: str):
@@ -1493,9 +1566,14 @@ class StrikerScanner:
                 self._vuln_signatures.add(sig)
                 self.vulnerabilities.append(v)
 
-    def _scan_with_threads(self, urls: List[str], tester_method, max_workers: int = 5):
+    def _scan_with_threads(self, urls: List[str], tester_method,
+                           max_workers: int = 5, max_targets: int = 20):
+        targets = urls[:max_targets]
+        if len(urls) > max_targets:
+            log_warning(f"Scanning first {max_targets}/{len(urls)} URLs "
+                        f"(raise max_targets to cover more)")
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = [executor.submit(tester_method, url) for url in urls[:20]]
+            futures = [executor.submit(tester_method, url) for url in targets]
             for future in as_completed(futures):
                 try:
                     self._add_vulnerabilities(future.result())
@@ -1547,7 +1625,6 @@ class StrikerScanner:
         urls_with_params = [u for u, d in self.crawled_data.items() if d.parameters]
         forms_found      = sum(1 for d in self.crawled_data.values() if d.forms)
 
-        # ← Salva stats crawler in all_findings
         self.all_findings['crawler_stats'] = {
             'pages_visited':    len(self.crawled_data),
             'urls_with_params': len(urls_with_params),
@@ -1567,7 +1644,6 @@ class StrikerScanner:
         self.all_findings['wordpress'] = WordPressDetector(self.target_url).scan()
         self.all_findings['waf']       = WAFDetector(self.target_url).scan()
 
-        # ← Passa all_findings al reporter
         reporter     = ReportGenerator(self.vulnerabilities,
                                        all_findings=self.all_findings)
         report_files = reporter.generate_all()
@@ -1775,9 +1851,17 @@ def main_menu():
                     log_warning(f"Could not load wordlist: {e}. Using default.")
             try:
                 scanner = DNSScanner(raw)
-                dns_data = scanner.scan()
-                if wordlist:
-                    scanner.enumerate_subdomains(wordlist)
+                # Apply the custom wordlist BEFORE the scan so it actually gets used.
+                scanner.get_dns_records()
+                scanner.enumerate_subdomains(wordlist)
+                scanner.try_zone_transfer()
+                report_file = scanner.generate_dns_html()
+                dns_data = {
+                    "domain":      scanner.domain,
+                    "dns_records": scanner.dns_records,
+                    "subdomains":  scanner.found_subs,
+                    "report":      report_file,
+                }
                 findings = {'dns': dns_data}
                 ReportGenerator([], all_findings=findings).generate_all()
             except Exception as e:
