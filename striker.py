@@ -1118,6 +1118,330 @@ class DNSScanner:
 
 
 # ──────────────────────────────────────────────────────────────
+# SHARED DARK REPORT SHELL (whois / reverse-ip)
+# ──────────────────────────────────────────────────────────────
+def _is_ip_literal(value: str) -> bool:
+    """True if `value` is a bare IPv4 or IPv6 address (not a hostname)."""
+    for family in (socket.AF_INET, socket.AF_INET6):
+        try:
+            socket.inet_pton(family, value)
+            return True
+        except OSError:
+            continue
+    return False
+
+
+def _dark_report_html(title: str, subtitle: str, body_html: str) -> str:
+    return f"""<!DOCTYPE html><html lang="en"><head><meta charset="UTF-8">
+<title>{esc(title)}</title>
+<style>
+  :root{{--bg:#0a0a0a;--bg2:#111;--green:#00ff41;--dkgreen:#00b32c;--dim:#1a3a1a;--border:#1e5e1e;--text:#b8ffb8;--header:#003d00;--cyan:#00e5ff;}}
+  *{{box-sizing:border-box;margin:0;padding:0;}}
+  body{{background:var(--bg);color:var(--text);font-family:'Courier New',monospace;font-size:13px;}}
+  .wrapper{{padding:20px;max-width:1200px;margin:auto;}}
+  .header{{text-align:center;padding:30px 0 10px;border-bottom:2px solid var(--border);margin-bottom:20px;}}
+  .header pre{{color:var(--green);font-size:11px;text-shadow:0 0 8px var(--green);}}
+  .header .sub{{color:var(--dkgreen);margin-top:8px;}}
+  .stats{{display:flex;flex-wrap:wrap;gap:12px;margin-bottom:20px;}}
+  .stat-box{{flex:1 1 120px;background:var(--dim);border:1px solid var(--border);border-radius:4px;padding:12px;text-align:center;}}
+  .stat-box .num{{font-size:22px;color:var(--green);font-weight:bold;word-break:break-all;}}
+  .stat-box .lbl{{font-size:10px;color:var(--dkgreen);text-transform:uppercase;}}
+  .section{{background:var(--bg2);border:1px solid var(--border);border-radius:4px;padding:16px;margin-bottom:20px;}}
+  .section h2{{color:var(--green);font-size:13px;margin-bottom:12px;text-transform:uppercase;letter-spacing:.1em;}}
+  table{{width:100%;border-collapse:collapse;}}
+  th{{background:var(--header);color:var(--green);padding:8px 12px;text-align:left;border-bottom:1px solid var(--border);font-size:11px;text-transform:uppercase;}}
+  td{{padding:6px 12px;border-bottom:1px solid #161616;word-break:break-all;vertical-align:top;}}
+  tr:hover td{{background:var(--dim);}}
+  a{{color:var(--green);text-decoration:none;}} a:hover{{text-decoration:underline;color:#fff;}}
+  pre.raw{{background:#050505;border:1px solid var(--border);padding:12px;white-space:pre-wrap;word-break:break-all;color:#8fdf8f;font-size:12px;max-height:600px;overflow:auto;}}
+  .empty{{color:#333;text-align:center;padding:20px;}}
+  .footer{{text-align:center;color:#2a4a2a;padding:20px 0;font-size:11px;border-top:1px solid var(--border);}}
+</style></head><body>
+<div class="wrapper">
+  <div class="header"><pre>STRIKER v4.3</pre><div class="sub">{esc(subtitle)}</div>
+    <div style="color:#555;font-size:11px">Generated: {datetime.now().strftime('%Y-%m-%d %H:%M:%S')}</div>
+  </div>
+  {body_html}
+  <div class="footer">STRIKER v4.3 | OSINT Surface Analysis | {datetime.now().year}</div>
+</div></body></html>"""
+
+
+# ──────────────────────────────────────────────────────────────
+# WHOIS LOOKUP  (option 10)
+# ──────────────────────────────────────────────────────────────
+class WhoisLookup:
+    DOMAIN_FIELDS = {
+        "Registrar":          r"Registrar:\s*(.+)",
+        "Creation Date":      r"Creation Date:\s*(.+)",
+        "Expiry Date":        r"(?:Registry Expiry Date|Registrar Registration Expiration Date|Expiration Date):\s*(.+)",
+        "Updated Date":       r"Updated Date:\s*(.+)",
+        "Registrant Org":     r"Registrant Organization:\s*(.+)",
+        "Registrant Country": r"Registrant Country:\s*(.+)",
+        "Abuse Email":        r"Registrar Abuse Contact Email:\s*(.+)",
+    }
+    # Fields for IP / ASN objects as returned by the RIRs (ARIN, RIPE, APNIC…).
+    IP_FIELDS = {
+        "Net Range":    r"(?:inetnum|inet6num|NetRange):\s*(.+)",
+        "CIDR":         r"CIDR:\s*(.+)",
+        "Net Name":     r"(?:netname|NetName):\s*(.+)",
+        "Organization": r"(?:org-name|OrgName|Organization):\s*(.+)",
+        "Country":      r"[Cc]ountry:\s*(.+)",
+        "Origin AS":    r"(?:origin|OriginAS):\s*(AS?\d+)",
+        "Abuse Email":  r"(?:abuse-mailbox|OrgAbuseEmail):\s*(.+)",
+    }
+
+    def __init__(self, target: str):
+        if target.startswith("http"):
+            target = get_domain_from_url(target)
+        self.target = target.strip()
+        self.is_ip  = _is_ip_literal(self.target)
+        # Domains are lowercased; IP / ASN literals are kept verbatim.
+        self.domain = self.target if self.is_ip else self.target.lower()
+        self.raw    = ""
+        self.parsed: Dict[str, object] = {}
+
+    def _run_cmd(self) -> Optional[str]:
+        try:
+            result = subprocess.run(["whois", self.domain],
+                                    capture_output=True, text=True, timeout=15)
+            if result.returncode == 0 and result.stdout.strip():
+                return result.stdout
+        except (FileNotFoundError, subprocess.TimeoutExpired):
+            pass
+        return None
+
+    def _query_server(self, server: str, query: str) -> Optional[str]:
+        """Raw WHOIS protocol (TCP/43) fallback when the `whois` binary is absent."""
+        try:
+            with socket.create_connection((server, 43), timeout=10) as s:
+                s.sendall((query + "\r\n").encode())
+                data = b""
+                while True:
+                    chunk = s.recv(4096)
+                    if not chunk:
+                        break
+                    data += chunk
+            return data.decode(errors="ignore")
+        except Exception:
+            return None
+
+    def fetch(self) -> str:
+        raw = self._run_cmd()
+        if not raw:
+            log_info("[WHOIS] 'whois' binary unavailable – using socket fallback (port 43)")
+            server   = "whois.iana.org"
+            referral = self._query_server(server, self.domain)
+            if referral:
+                m = re.search(r"refer:\s*(\S+)", referral, re.IGNORECASE)
+                if m:
+                    server = m.group(1).strip()
+                    raw = self._query_server(server, self.domain)
+            raw = raw or referral
+        self.raw = raw or ""
+        self._parse()
+        return self.raw
+
+    def _parse(self):
+        parsed: Dict[str, object] = {}
+        field_set = self.IP_FIELDS if self.is_ip else self.DOMAIN_FIELDS
+        for label, pattern in field_set.items():
+            m = re.search(pattern, self.raw, re.IGNORECASE)
+            if m:
+                parsed[label] = m.group(1).strip()
+        if self.is_ip:
+            # RIR objects often carry several descr: lines (org / network info).
+            descr = sorted({m.strip() for m in
+                            re.findall(r"descr:\s*(.+)", self.raw, re.IGNORECASE)})
+            if descr and "Organization" not in parsed:
+                parsed["Organization"] = descr
+        else:
+            ns = sorted({m.strip().lower() for m in
+                         re.findall(r"Name Server:\s*(.+)", self.raw, re.IGNORECASE)})
+            if ns:
+                parsed["Name Servers"] = ns
+            status = sorted({m.strip() for m in
+                             re.findall(r"(?:Domain Status|Status):\s*(.+)", self.raw, re.IGNORECASE)})
+            if status:
+                parsed["Status"] = status
+        self.parsed = parsed
+
+    def generate_html(self, output_dir: str = "./reports") -> str:
+        Path(output_dir).mkdir(exist_ok=True)
+        ts       = datetime.now().strftime("%Y%m%d_%H%M%S")
+        filename = Path(output_dir) / f"striker_whois_{self.domain}_{ts}.html"
+        rows = ""
+        for k, v in self.parsed.items():
+            val = '<br>'.join(esc(x) for x in v) if isinstance(v, list) else esc(v)
+            rows += (f'<tr><td style="color:#00ff41;font-weight:bold;width:220px">{esc(k)}</td>'
+                     f'<td>{val}</td></tr>\n')
+        if not rows:
+            rows = '<tr><td colspan="2" class="empty">No parsed fields</td></tr>'
+        body = (f'<div class="section"><h2>▸ Parsed WHOIS — {esc(self.domain)}</h2>'
+                f'<table><thead><tr><th>Field</th><th>Value</th></tr></thead>'
+                f'<tbody>{rows}</tbody></table></div>'
+                f'<div class="section"><h2>▸ Raw WHOIS</h2>'
+                f'<pre class="raw">{esc(self.raw) or "No data"}</pre></div>')
+        doc = _dark_report_html(f"STRIKER WHOIS – {self.domain}",
+                                f"WHOIS — {self.domain}", body)
+        with open(filename, 'w', encoding='utf-8') as f:
+            f.write(doc)
+        log_success(f"WHOIS HTML report saved → {filename}")
+        return str(filename)
+
+    def scan(self) -> Dict:
+        log_title("WHOIS Lookup")
+        log_info(f"Target {'IP/ASN' if self.is_ip else 'domain'}: {self.domain}")
+        self.fetch()
+        if not self.raw:
+            log_warning("No WHOIS data retrieved")
+        for k, v in self.parsed.items():
+            log_kv(k, ', '.join(v) if isinstance(v, list) else str(v))
+        report = self.generate_html()
+        log_success(f"Report: {report}")
+        return {"domain": self.domain, "parsed": self.parsed,
+                "raw": self.raw, "report": report}
+
+
+# ──────────────────────────────────────────────────────────────
+# REVERSE IP LOOKUP  (option 9)
+# ──────────────────────────────────────────────────────────────
+class ReverseIPLookup:
+    # Co-hosted domains need an external dataset; we use hackertarget's free API
+    # (rate-limited, no key). PTR (reverse DNS) is resolved locally and always tried.
+    API_URL = "https://api.hackertarget.com/reverseiplookup/?q={}"
+
+    def __init__(self, target: str):
+        if target.startswith("http"):
+            target = get_domain_from_url(target)
+        self.target  = target.strip()
+        self.ip      = None
+        self.ptr: List[str]     = []
+        self.domains: List[str] = []
+
+    def resolve_ip(self) -> Optional[str]:
+        try:
+            socket.inet_aton(self.target)   # already an IPv4 literal
+            self.ip = self.target
+        except OSError:
+            try:
+                self.ip = socket.gethostbyname(self.target)
+            except Exception:
+                self.ip = None
+        return self.ip
+
+    def reverse_dns(self) -> List[str]:
+        if not self.ip:
+            return []
+        try:
+            host, aliases, _ = socket.gethostbyaddr(self.ip)
+            self.ptr = sorted({host, *aliases})
+        except Exception:
+            self.ptr = []
+        return self.ptr
+
+    def _provider_hackertarget(self) -> Set[str]:
+        out: Set[str] = set()
+        resp = safe_request(self.API_URL.format(self.ip))
+        if not resp or resp.status_code != 200:
+            return out
+        text = resp.text.strip()
+        low  = text.lower()
+        if not text or "error" in low or "api count exceeded" in low or "no records" in low:
+            if text:
+                log_warning(f"  hackertarget: {text[:80]}")
+            return out
+        out.update(l.strip().lower() for l in text.splitlines() if l.strip())
+        return out
+
+    def _provider_rapiddns(self) -> Set[str]:
+        out: Set[str] = set()
+        resp = safe_request(f"https://rapiddns.io/sameip/{self.ip}?full=1")
+        if not resp or resp.status_code != 200:
+            return out
+        try:
+            soup = BeautifulSoup(resp.text, "html.parser")
+            for row in soup.select("table tbody tr"):
+                cells = row.find_all("td")
+                if cells:
+                    dom = cells[0].get_text(strip=True).lower()
+                    if dom and "." in dom and " " not in dom:
+                        out.add(dom)
+        except Exception as e:
+            log_warning(f"  rapiddns parse error: {e}")
+        return out
+
+    # No-key providers, queried in order and merged. Add keyed sources
+    # (viewdns, securitytrails) here if you have API keys.
+    PROVIDERS = ("_provider_hackertarget", "_provider_rapiddns")
+
+    def reverse_ip_lookup(self) -> List[str]:
+        if not self.ip:
+            return []
+        found: Set[str] = set()
+        for name in self.PROVIDERS:
+            label = name.replace("_provider_", "")
+            log_info(f"  querying {label}…")
+            try:
+                res = getattr(self, name)()
+                if res:
+                    log_success(f"  {label}: {len(res)} domains")
+                    found |= res
+            except Exception as e:
+                log_warning(f"  {label} failed: {e}")
+        # PTR hostnames share the IP too – fold them into the result set.
+        found |= {p.lower().rstrip('.') for p in self.ptr if '.' in p}
+        self.domains = sorted(found)
+        return self.domains
+
+    def generate_html(self, output_dir: str = "./reports") -> str:
+        Path(output_dir).mkdir(exist_ok=True)
+        ts        = datetime.now().strftime("%Y%m%d_%H%M%S")
+        safe_name = re.sub(r'[^\w.-]', '_', self.target)
+        filename  = Path(output_dir) / f"striker_revip_{safe_name}_{ts}.html"
+        dom_rows = "".join(
+            f'<tr><td><a href="http://{esc(d)}" target="_blank" rel="noopener noreferrer">{esc(d)}</a></td></tr>\n'
+            for d in self.domains) or '<tr><td class="empty">No co-hosted domains found</td></tr>'
+        ptr_rows = "".join(f'<tr><td>{esc(p)}</td></tr>\n' for p in self.ptr) \
+                   or '<tr><td class="empty">No PTR record</td></tr>'
+        body = (f'<div class="stats">'
+                f'<div class="stat-box"><div class="num">{esc(self.ip or "—")}</div><div class="lbl">Resolved IP</div></div>'
+                f'<div class="stat-box"><div class="num">{len(self.ptr)}</div><div class="lbl">PTR Records</div></div>'
+                f'<div class="stat-box"><div class="num">{len(self.domains)}</div><div class="lbl">Co-hosted Domains</div></div>'
+                f'</div>'
+                f'<div class="section"><h2>▸ PTR (Reverse DNS)</h2>'
+                f'<table><tbody>{ptr_rows}</tbody></table></div>'
+                f'<div class="section"><h2>▸ Co-hosted Domains ({len(self.domains)})</h2>'
+                f'<table><tbody>{dom_rows}</tbody></table></div>')
+        doc = _dark_report_html(
+            f"STRIKER Reverse IP – {self.target}",
+            f"Reverse IP — {self.target} ({self.ip or 'unresolved'})", body)
+        with open(filename, 'w', encoding='utf-8') as f:
+            f.write(doc)
+        log_success(f"Reverse IP HTML report saved → {filename}")
+        return str(filename)
+
+    def scan(self) -> Dict:
+        log_title("Reverse IP Lookup")
+        log_info(f"Target: {self.target}")
+        self.resolve_ip()
+        if not self.ip:
+            log_error("Could not resolve target to an IP")
+            return {"target": self.target, "ip": None, "ptr": [],
+                    "domains": [], "report": None}
+        log_kv("Resolved IP", self.ip, True)
+        self.reverse_dns()
+        if self.ptr:
+            log_success(f"PTR: {', '.join(self.ptr)}")
+        log_info("Querying reverse-IP datasets…")
+        self.reverse_ip_lookup()
+        log_kv("Co-hosted domains", str(len(self.domains)), bool(self.domains))
+        report = self.generate_html()
+        log_success(f"Report: {report}")
+        return {"target": self.target, "ip": self.ip, "ptr": self.ptr,
+                "domains": self.domains, "report": report}
+
+
+# ──────────────────────────────────────────────────────────────
 # WORDPRESS DETECTOR
 # ──────────────────────────────────────────────────────────────
 class WordPressDetector:
@@ -1704,6 +2028,8 @@ def main_menu():
   6) {Fore.YELLOW}WAF{Style.RESET_ALL}
   7) {Fore.YELLOW}DNS{Style.RESET_ALL}
   8) {Fore.YELLOW}Full Link Extractor{Style.RESET_ALL}
+  9) {Fore.YELLOW}Reverse IP{Style.RESET_ALL}
+ 10) {Fore.YELLOW}WHOIS{Style.RESET_ALL}
   0) {Fore.RED}Exit{Style.RESET_ALL}
 {Fore.BLUE}└──────────────────────────────────────────────────────────┘{Style.RESET_ALL}
 """)
@@ -1898,6 +2224,28 @@ def main_menu():
                 log_success(f"Matrix report → {report}")
             except Exception as e:
                 log_error(f"Link extraction error: {e}")
+
+        # ── 9: Reverse IP ─────────────────────────────────────
+        elif choice == "9":
+            raw = input("Enter target domain or IP: ").strip()
+            if not raw:
+                log_error("Empty input")
+                continue
+            try:
+                ReverseIPLookup(raw).scan()
+            except Exception as e:
+                log_error(f"Reverse IP error: {e}")
+
+        # ── 10: WHOIS ─────────────────────────────────────────
+        elif choice == "10":
+            raw = input("Enter target domain: ").strip()
+            if not raw:
+                log_error("Empty input")
+                continue
+            try:
+                WhoisLookup(raw).scan()
+            except Exception as e:
+                log_error(f"WHOIS error: {e}")
 
         # ── 0: Exit ──────────────────────────────────────────
         elif choice == "0":
