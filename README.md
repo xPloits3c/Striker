@@ -66,7 +66,6 @@ The tool compares the normal response with the modified one. If:
 -----------
 
 **👨‍💻 Author**
------------
 Developed by: **`xPloits3c`**
-
+-----------
 License: MIT
